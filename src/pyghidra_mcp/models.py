@@ -65,6 +65,7 @@ class ImportRequestResult(BaseModel):
 class SaveRequestResult(BaseModel):
     pass
 
+
 class GotoResponse(BaseModel):
     binary_name: str
     address: str
@@ -251,3 +252,20 @@ class CallGraphResult(BaseModel):
     display_type: CallGraphDisplayType
     graph: str = Field(..., description="MermaidJS graph string")
     mermaid_url: str
+
+
+class ScriptResult(BaseModel):
+    binary_name: str
+    script_path: str
+    stdout: str = ""
+    stderr: str = ""
+    error: str | None = None
+
+
+class CommandResult(BaseModel):
+    binary_name: str
+    command: str
+    result: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    error: str | None = None

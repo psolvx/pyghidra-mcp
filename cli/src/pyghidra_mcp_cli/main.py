@@ -36,6 +36,8 @@ from .commands import (
     open_cmd,
     read,
     rename,
+    run_command,
+    run_script,
     save,
     search,
     set_cmd,
@@ -139,6 +141,8 @@ cli.add_command(import_cmd.import_cmd)
 cli.add_command(save.save)
 cli.add_command(delete.delete)
 cli.add_command(metadata.metadata)
+cli.add_command(run_script.run_script)
+cli.add_command(run_command.run_command)
 
 
 if __name__ == "__main__":

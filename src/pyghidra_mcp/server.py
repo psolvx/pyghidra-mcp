@@ -65,6 +65,8 @@ def register_common_tools(server: FastMCP) -> None:
     server.tool()(mcp_tools.disassemble)
     server.tool()(mcp_tools.gen_callgraph)
     server.tool()(mcp_tools.import_binary)
+    server.tool()(mcp_tools.run_script)
+    server.tool()(mcp_tools.run_command)
 
 
 def register_gui_tools(server: FastMCP) -> None:
@@ -300,6 +302,15 @@ def run_mcp_server(mcp: FastMCP, transport: str) -> None:
         "external Ghidra process."
     ),
 )
+@optgroup.option(
+    "--repl/--no-repl",
+    default=False,
+    show_default=True,
+    help=(
+        "Launch an interactive IPython REPL with live Ghidra objects alongside the MCP server. "
+        "Requires a non-stdio transport. Install IPython with: pip install pyghidra-mcp[repl]"
+    ),
+)
 # --- Project Options ---
 @optgroup.group("Project Management")
 @optgroup.option(
@@ -362,7 +373,7 @@ def run_mcp_server(mcp: FastMCP, transport: str) -> None:
     help="Location to store GZFs of analyzed binaries.",
 )
 @click.argument("input_paths", type=click.Path(exists=True), nargs=-1)
-def main(
+def main(  # noqa: C901
     transport: str,
     input_paths: list[Path],
     project_path: Path,
@@ -379,6 +390,7 @@ def main(
     max_workers: int,
     wait_for_analysis: bool,
     gui: bool,
+    repl: bool,
     list_project_binaries: bool,
     delete_project_binary: str | None,
     sym_file_path: str | None,
@@ -407,6 +419,13 @@ def main(
     mcp.settings.port = port
     mcp.settings.host = host
 
+    # Validate --repl constraints
+    if repl and transport == "stdio":
+        raise click.UsageError(
+            "--repl requires --transport streamable-http or "
+            "--transport http (stdio conflicts with terminal)"
+        )
+
     if gui:
         if transport == "stdio":
             raise click.UsageError("--gui requires --transport streamable-http or --transport http")
@@ -424,7 +443,17 @@ def main(
         def gui_server_thread() -> None:
             try:
                 init_gui_context(mcp=mcp, project_spec=project_spec, input_paths=input_paths)
-                run_mcp_server(mcp, transport)
+                if repl:
+                    # MCP server on its own daemon thread; REPL will own main thread
+                    mcp_server = threading.Thread(
+                        target=run_mcp_server,
+                        args=(mcp, transport),
+                        name="pyghidra-mcp-http-server",
+                        daemon=True,
+                    )
+                    mcp_server.start()
+                else:
+                    run_mcp_server(mcp, transport)
             except BaseException as exc:
                 gui_server_error.append(exc)
                 logger.exception("GUI MCP server failed during startup or runtime.")
@@ -436,14 +465,28 @@ def main(
             daemon=True,
         )
         server_thread.start()
-        try:
-            launcher.run_gui_event_loop()
-        finally:
+
+        if repl:
+            # REPL owns the main thread for proper terminal I/O
+            from pyghidra_mcp.repl import launch_repl, wait_for_context
+
+            ctx = wait_for_context(mcp)
+            launch_repl(ctx, gui_mode=True)
+            # REPL exited — shut down GUI
             launcher.request_shutdown()
             launcher.wait_for_shutdown()
             context = getattr(mcp, "_pyghidra_context", None)
             if context is not None:
                 context.close()
+        else:
+            try:
+                launcher.run_gui_event_loop()
+            finally:
+                launcher.request_shutdown()
+                launcher.wait_for_shutdown()
+                context = getattr(mcp, "_pyghidra_context", None)
+                if context is not None:
+                    context.close()
         if gui_server_error:
             raise RuntimeError("GUI MCP server failed to start.") from gui_server_error[0]
         return
@@ -470,10 +513,24 @@ def main(
         symbols_path=symbols_path,
     )
 
-    try:
-        run_mcp_server(mcp, transport)
-    finally:
-        mcp._pyghidra_context.close()  # type: ignore
+    if repl:
+        # MCP server on a daemon thread; REPL owns main thread
+        from pyghidra_mcp.repl import launch_repl
+
+        server_thread = threading.Thread(
+            target=run_mcp_server,
+            args=(mcp, transport),
+            name="pyghidra-mcp-http-server",
+            daemon=True,
+        )
+        server_thread.start()
+        launch_repl(mcp._pyghidra_context, gui_mode=False)  # type: ignore
+        # REPL exited — daemon server thread dies with process
+    else:
+        try:
+            run_mcp_server(mcp, transport)
+        finally:
+            mcp._pyghidra_context.close()  # type: ignore
 
 
 if __name__ == "__main__":

@@ -551,3 +551,31 @@ class PyGhidraMcpClient:
             },
         )
         return self._extract_result(result)
+
+    async def run_script(
+        self, binary_name: str, script_path: str, script_args: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Run a Python script in the Ghidra scripting environment."""
+        if not self._connected:
+            raise ClientError("Not connected")
+
+        args: dict[str, Any] = {
+            "binary_name": binary_name,
+            "script_path": script_path,
+        }
+        if script_args:
+            args["script_args"] = script_args
+
+        result = await self._session.call_tool("run_script", args)
+        return self._extract_result(result)
+
+    async def run_command(self, binary_name: str, command: str) -> dict[str, Any]:
+        """Execute a Python expression/statement in the Ghidra scripting environment."""
+        if not self._connected:
+            raise ClientError("Not connected")
+
+        result = await self._session.call_tool(
+            "run_command",
+            {"binary_name": binary_name, "command": command},
+        )
+        return self._extract_result(result)

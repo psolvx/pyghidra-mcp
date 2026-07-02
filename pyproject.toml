@@ -59,6 +59,7 @@ dev = [
 
 
 [project.optional-dependencies]
+repl = ["ipython>=8.0"]
 dev = [
     "pytest>=8.4.1",
     "pytest-asyncio>=0.23.0",
@@ -111,8 +112,9 @@ select = [
     "C90",
     "RUF",
 ]
-ignore = ["F821", "E402"]
+ignore = ["F821", "E402", "N802"]
 # this is because of Java / Python import issues (see Jpype)
+# N802: method names must match pyghidra/ghidra Java API (toAddr, createFunction, etc.)
 # top of file must be ignored as well
 
 

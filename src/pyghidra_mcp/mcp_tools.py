@@ -20,6 +20,7 @@ from pyghidra_mcp.models import (
     CallGraphDisplayType,
     CallGraphResult,
     CodeSearchResults,
+    CommandResult,
     CommentResponse,
     CrossReferenceInfos,
     DecompiledFunction,
@@ -35,6 +36,7 @@ from pyghidra_mcp.models import (
     ProgramInfos,
     RenameResponse,
     SaveRequestResult,
+    ScriptResult,
     SearchMode,
     StringSearchResults,
     SymbolSearchResults,
@@ -530,9 +532,234 @@ def import_binary(binary_path: str, ctx: Context) -> ImportRequestResult:
     pyghidra_context: MCPContext = ctx.request_context.lifespan_context
     return pyghidra_context.import_binary_backgrounded(binary_path)
 
+
 @mcp_error_handler
 def save(ctx: Context) -> SaveRequestResult:
-    '''Save all programs.'''
+    """Save all programs."""
     pyghidra_context: MCPContext = ctx.request_context.lifespan_context
     pyghidra_context.save()
     return SaveRequestResult()
+
+
+@mcp_error_handler
+async def run_script(
+    binary_name: str,
+    script_path: str,
+    ctx: Context,
+    script_args: list[str] | None = None,
+) -> ScriptResult:
+    """Execute a Python script in the Ghidra scripting environment.
+
+    The script has access to all Ghidra scripting API methods (toAddr,
+    createFunction, getCurrentProgram, etc.) and runs against the
+    specified binary.  Stdout, stderr, and any exception are captured
+    and returned so the caller can inspect results and errors.
+    """
+    import io
+    import sys
+    import traceback
+    from pathlib import Path
+
+    pyghidra_context: MCPContext = ctx.request_context.lifespan_context
+    program_info = pyghidra_context.get_program_info(binary_name)
+
+    # Resolve script path
+    script = Path(script_path)
+    if not script.is_file():
+        raise ValueError(f"Script not found: {script_path}")
+
+    def _run() -> ScriptResult:
+        from pyghidra.script import PyGhidraScript
+
+        # Build a script instance with the target program
+        pyghidra_script = PyGhidraScript()
+        java_script = pyghidra_script._script
+
+        # Initialize with a GhidraState pointing at the target program
+        from ghidra.app.script import GhidraState, ScriptControls
+        from ghidra.util.task import TaskMonitor
+
+        state = GhidraState(
+            None,  # tool (headless — no tool)
+            pyghidra_context.project,
+            program_info.program,
+            None,  # location
+            None,  # selection
+            None,  # highlight
+        )
+        writer = java_script.getWriter() if hasattr(java_script, "getWriter") else None
+        monitor = java_script.getMonitor() if hasattr(java_script, "getMonitor") else None
+        if writer is None:
+            from java.io import PrintWriter  # type: ignore
+            from java.lang import System  # type: ignore
+
+            writer = PrintWriter(System.out)
+        if monitor is None:
+            monitor = TaskMonitor.DUMMY
+        java_script.set(state, ScriptControls(writer, None, monitor))
+
+        # Capture stdout/stderr
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        error_msg: str | None = None
+
+        try:
+            sys.stdout = stdout_buf
+            sys.stderr = stderr_buf
+
+            # Patch get_current_interpreter so the script can find our interpreter
+            import pyghidra.script as _ps
+
+            prev_interpreter = _ps._headless_interpreter
+            from pyghidra_mcp.repl import GhidraInterpreter
+
+            class _ScriptInterpreter(GhidraInterpreter):
+                """Lightweight interpreter that always targets the requested program."""
+
+                def _get_current_program(self):
+                    return program_info.program
+
+            interp = _ScriptInterpreter(pyghidra_context)
+            _ps._headless_interpreter = interp
+
+            try:
+                pyghidra_script.run(str(script), script_args or [])
+            except Exception:
+                error_msg = traceback.format_exc()
+            finally:
+                _ps._headless_interpreter = prev_interpreter
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+        return ScriptResult(
+            binary_name=binary_name,
+            script_path=str(script),
+            stdout=stdout_buf.getvalue(),
+            stderr=stderr_buf.getvalue(),
+            error=error_msg,
+        )
+
+    return await asyncio.to_thread(_run)
+
+
+@mcp_error_handler
+async def run_command(
+    binary_name: str,
+    command: str,
+    ctx: Context,
+) -> CommandResult:
+    """Execute a single Python expression or statement in the Ghidra scripting
+    environment against the specified binary.
+
+    The expression has access to the full Ghidra API (toAddr,
+    createFunction, getCurrentProgram, etc.).  The result of the
+    expression is returned as a string.  For statements that produce
+    no value (e.g. assignments, function calls), an empty result is
+    returned.  Any stdout, stderr, or exception is captured.
+    """
+    import io
+    import sys
+    import traceback
+
+    pyghidra_context: MCPContext = ctx.request_context.lifespan_context
+    program_info = pyghidra_context.get_program_info(binary_name)
+
+    def _run() -> CommandResult:
+        from ghidra.app.script import GhidraState, ScriptControls
+        from ghidra.util.task import TaskMonitor
+        from pyghidra.script import PyGhidraScript
+
+        # Build interpreter + namespace
+        from pyghidra_mcp.repl import GhidraInterpreter, _interpreter_namespace
+
+        class _ScriptInterpreter(GhidraInterpreter):
+            """Lightweight interpreter that always targets the requested program."""
+
+            def _get_current_program(self):
+                return program_info.program
+
+        interp = _ScriptInterpreter(pyghidra_context)
+
+        # Set up PyGhidraScript so getState/runCommand work
+        pyghidra_script = PyGhidraScript()
+        java_script = pyghidra_script._script
+        state = GhidraState(
+            None,
+            pyghidra_context.project,
+            program_info.program,
+            None,
+            None,
+            None,
+        )
+        writer = java_script.getWriter() if hasattr(java_script, "getWriter") else None
+        monitor = java_script.getMonitor() if hasattr(java_script, "getMonitor") else None
+        if writer is None:
+            from java.io import PrintWriter  # type: ignore
+            from java.lang import System  # type: ignore
+
+            writer = PrintWriter(System.out)
+        if monitor is None:
+            monitor = TaskMonitor.DUMMY
+        java_script.set(state, ScriptControls(writer, None, monitor))
+
+        # Build namespace
+        ns: dict = {}
+        ns.update(_interpreter_namespace(interp))
+        ns["program"] = program_info.program
+        ns["listing"] = program_info.program.getListing()
+        ns["symbol_table"] = program_info.program.getSymbolTable()
+        ns["function_manager"] = program_info.program.getFunctionManager()
+        try:
+            import jpype
+
+            ns["ghidra"] = jpype.JPackage("ghidra")
+            ns["java"] = jpype.JPackage("java")
+        except Exception:
+            pass
+
+        # Patch get_current_interpreter
+        import pyghidra.script as _ps
+
+        prev_interpreter = _ps._headless_interpreter
+        _ps._headless_interpreter = interp
+
+        # Capture stdout/stderr
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        error_msg: str | None = None
+        result_str = ""
+
+        try:
+            sys.stdout = stdout_buf
+            sys.stderr = stderr_buf
+
+            # Try eval first (for expressions), fall back to exec (for statements)
+            try:
+                result = eval(command, ns)
+                if result is not None:
+                    result_str = str(result)
+            except SyntaxError:
+                exec(command, ns)
+
+        except Exception:
+            error_msg = traceback.format_exc()
+        finally:
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+            _ps._headless_interpreter = prev_interpreter
+
+        return CommandResult(
+            binary_name=binary_name,
+            command=command,
+            result=result_str,
+            stdout=stdout_buf.getvalue(),
+            stderr=stderr_buf.getvalue(),
+            error=error_msg,
+        )
+
+    return await asyncio.to_thread(_run)
